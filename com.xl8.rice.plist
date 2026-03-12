@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.xl8.rice</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/xl8/Project/rice/main.py</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/xl8/Project/rice</string>
+
+    <!-- 로그인 시 자동 시작 -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 종료되면 자동 재시작 -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- 로그 저장 -->
+    <key>StandardOutPath</key>
+    <string>/Users/xl8/Project/rice/logs/rice.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/xl8/Project/rice/logs/rice_error.log</string>
+
+    <!-- 환경변수 -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+</dict>
+</plist>
