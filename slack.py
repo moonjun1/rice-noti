@@ -29,6 +29,7 @@ from typing import Any, Optional
 
 import httpx
 
+from gemini import DishNutrition
 from instagram import InstagramPost
 
 logger = logging.getLogger(__name__)
@@ -98,7 +99,37 @@ def _build_header_text(alert_type: AlertType) -> str:
     return "🔔 Oakwood 카페테리아에 새 게시물이 올라왔어요!"
 
 
-def _build_payload(post: InstagramPost, alert_type: AlertType) -> dict[str, Any]:
+def _build_nutrition_text(dishes: list[DishNutrition]) -> str:
+    """Format dish nutrition list into a Slack mrkdwn string."""
+    lines = ["📊 *영양 정보 (Gemini AI 추정)*"]
+    for d in dishes:
+        lines.append(
+            f"• *{d.dish}*: 🔥 {d.calories}kcal"
+            f" | 💪 단백질 {d.protein_g}g"
+            f" | 🌾 탄수화물 {d.carbs_g}g"
+            f" | 🥑 지방 {d.fat_g}g"
+        )
+
+    total_cal = sum(d.calories for d in dishes)
+    total_pro = round(sum(d.protein_g for d in dishes), 1)
+    total_car = round(sum(d.carbs_g for d in dishes), 1)
+    total_fat = round(sum(d.fat_g for d in dishes), 1)
+
+    lines.append("")
+    lines.append(
+        f"*총합 — 🔥 {total_cal}kcal"
+        f" | 💪 단백질 {total_pro}g"
+        f" | 🌾 탄수화물 {total_car}g"
+        f" | 🥑 지방 {total_fat}g*"
+    )
+    return "\n".join(lines)
+
+
+def _build_payload(
+    post: InstagramPost,
+    alert_type: AlertType,
+    nutrition: list[DishNutrition] | None = None,
+) -> dict[str, Any]:
     """
     Construct the Slack incoming webhook JSON payload.
 
@@ -107,11 +138,13 @@ def _build_payload(post: InstagramPost, alert_type: AlertType) -> dict[str, Any]
 
     The ``attachments`` list carries the inline image, caption, footer, and
     timestamp in the format Slack's legacy attachment API expects.
+    If *nutrition* is provided, a second attachment with per-dish nutrition
+    info is appended below the menu image.
     """
     caption = _truncate((post.caption or "").strip())
     ts = _iso_to_unix(post.timestamp)
 
-    attachment: dict[str, Any] = {
+    image_attachment: dict[str, Any] = {
         "image_url": post.image_url,
         "text": caption,
         "footer": "Oakwood Cafeteria Seoul",
@@ -121,11 +154,22 @@ def _build_payload(post: InstagramPost, alert_type: AlertType) -> dict[str, Any]
         "color": "#E1306C",  # Instagram brand pink
     }
     if ts is not None:
-        attachment["ts"] = ts
+        image_attachment["ts"] = ts
+
+    attachments: list[dict[str, Any]] = [image_attachment]
+
+    if nutrition:
+        attachments.append(
+            {
+                "text": _build_nutrition_text(nutrition),
+                "color": "#36a64f",  # green
+                "mrkdwn_in": ["text"],
+            }
+        )
 
     return {
         "text": _build_header_text(alert_type),
-        "attachments": [attachment],
+        "attachments": attachments,
     }
 
 
@@ -138,6 +182,7 @@ def send_post_to_slack(
     webhook_url: str,
     post: InstagramPost,
     alert_type: AlertType = AlertType.IMMEDIATE,
+    nutrition: list[DishNutrition] | None = None,
 ) -> bool:
     """
     POST *post* to the Slack *webhook_url*.
@@ -145,7 +190,7 @@ def send_post_to_slack(
     Returns True on success, False on any failure.  Errors are logged but
     never re-raised so the caller can continue its polling/scheduling loop.
     """
-    payload = _build_payload(post, alert_type)
+    payload = _build_payload(post, alert_type, nutrition=nutrition)
     logger.debug(
         "Sending %s Slack alert for post %s", alert_type.value, post.post_id
     )

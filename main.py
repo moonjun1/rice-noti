@@ -34,6 +34,7 @@ import holidays
 import pytz
 from dotenv import load_dotenv
 
+from gemini import analyze_menu_nutrition
 from instagram import InstagramPost, fetch_latest_post
 from scheduler import NoonScheduler, PollingScheduler
 from slack import AlertType, send_post_to_slack
@@ -68,6 +69,7 @@ CHECK_INTERVAL_MINUTES: int = int(os.environ.get("CHECK_INTERVAL_MINUTES", "15")
 NOON_HOUR: int = int(os.environ.get("NOON_HOUR", "12"))
 NOON_MINUTE: int = int(os.environ.get("NOON_MINUTE", "20"))
 TIMEZONE: str = os.environ.get("TIMEZONE", "Asia/Seoul")
+GEMINI_API_KEY: str = os.environ.get("GEMINI_API_KEY", "")
 
 # 인스타 체크 활성 시간대 (10:30 ~ 12:30)
 POLL_WINDOW_START = (10, 30)  # (hour, minute)
@@ -152,7 +154,18 @@ def _fetch_and_send(alert_type: AlertType) -> Optional[InstagramPost]:
 
     logger.info("Fetched post: %s (id=%s)", post.post_url, post.post_id)
 
-    sent = send_post_to_slack(SLACK_WEBHOOK_URL, post, alert_type=alert_type)
+    nutrition = None
+    if GEMINI_API_KEY:
+        logger.info("Analyzing menu nutrition with Gemini...")
+        nutrition = analyze_menu_nutrition(post.image_url, post.caption, GEMINI_API_KEY)
+        if nutrition:
+            logger.info("Gemini identified %d dish(es).", len(nutrition))
+        else:
+            logger.warning("Gemini returned no nutrition data; sending without it.")
+    else:
+        logger.debug("GEMINI_API_KEY not set — skipping nutrition analysis.")
+
+    sent = send_post_to_slack(SLACK_WEBHOOK_URL, post, alert_type=alert_type, nutrition=nutrition)
     return post if sent else None
 
 
