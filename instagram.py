@@ -1,19 +1,22 @@
 """
-Instagram scraper using instaloader.
+Instagram scraper with Playwright (cookie-authenticated).
 
-Fetches the latest post from a public Instagram profile without login.
+Uses a headless browser with saved cookies to bypass Instagram's login wall.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-import instaloader
-
 logger = logging.getLogger(__name__)
+
+COOKIES_PATH = Path(__file__).parent / ".ig_cookies.json"
 
 
 @dataclass(frozen=True)
@@ -27,39 +30,134 @@ class InstagramPost:
     timestamp: Optional[str]
 
 
-def fetch_latest_post(account: str, retries: int = 2) -> Optional[InstagramPost]:
+def _load_cookies() -> list[dict]:
+    """Load Instagram cookies from disk."""
+    if not COOKIES_PATH.exists():
+        logger.warning("No cookies file at %s", COOKIES_PATH)
+        return []
+    with open(COOKIES_PATH) as f:
+        return json.load(f)
+
+
+def _extract_post_from_page(page, shortcode: str) -> Optional[InstagramPost]:
+    """Extract post data from an already-navigated Playwright page."""
+    post_url = f"https://www.instagram.com/p/{shortcode}/"
+
+    # Prefer the actual <img> (uncropped) over og:image (square-cropped)
+    image_url = ""
+    all_imgs = page.query_selector_all('img[src*="cdninstagram"]')
+    for img_el in all_imgs:
+        alt = img_el.get_attribute("alt") or ""
+        if "profile picture" in alt.lower():
+            continue
+        image_url = img_el.get_attribute("src") or ""
+        if image_url:
+            break
+    if not image_url:
+        og_image = page.query_selector('meta[property="og:image"]')
+        if og_image:
+            image_url = og_image.get_attribute("content") or ""
+
+    caption = ""
+    og_desc = page.query_selector('meta[property="og:description"]')
+    if og_desc:
+        caption = og_desc.get_attribute("content") or ""
+
+    timestamp_str = None
+    time_el = page.query_selector("time[datetime]")
+    if time_el:
+        timestamp_str = time_el.get_attribute("datetime")
+
+    if not image_url:
+        logger.warning("Could not extract image URL for post %s", shortcode)
+        return None
+
+    return InstagramPost(
+        post_id=shortcode,
+        post_url=post_url,
+        image_url=image_url,
+        caption=caption,
+        timestamp=timestamp_str,
+    )
+
+
+def _open_browser_context(playwright):
+    """Create a Playwright browser context with Instagram cookies."""
+    browser = playwright.chromium.launch(headless=True)
+    ctx = browser.new_context(
+        user_agent=(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        viewport={"width": 1280, "height": 900},
+    )
+    cookies = _load_cookies()
+    if cookies:
+        ctx.add_cookies(cookies)
+    return browser, ctx
+
+
+def fetch_latest_post(account: str, **kwargs) -> Optional[InstagramPost]:
+    """Fetch the most recent post from an Instagram account."""
+    posts = fetch_recent_posts(account, count=1)
+    return posts[0] if posts else None
+
+
+def fetch_recent_posts(account: str, count: int = 6) -> list[InstagramPost]:
     """
-    Fetch the most recent post from a public Instagram account.
+    Fetch the *count* most recent posts from an Instagram account.
 
-    Returns None if scraping fails after retries.
+    Returns a list of InstagramPost ordered newest-first.
     """
-    L = instaloader.Instaloader()
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        logger.error("Playwright not installed")
+        return []
 
-    for attempt in range(retries + 1):
-        try:
-            profile = instaloader.Profile.from_username(L.context, account)
-            posts = profile.get_posts()
-            latest = next(iter(posts))
+    try:
+        with sync_playwright() as p:
+            browser, ctx = _open_browser_context(p)
+            page = ctx.new_page()
 
-            timestamp_str = None
-            if latest.date_utc:
-                timestamp_str = latest.date_utc.replace(tzinfo=timezone.utc).isoformat()
-
-            return InstagramPost(
-                post_id=latest.shortcode,
-                post_url=f"https://www.instagram.com/p/{latest.shortcode}/",
-                image_url=latest.url,
-                caption=latest.caption or "",
-                timestamp=timestamp_str,
+            page.goto(
+                f"https://www.instagram.com/{account}/",
+                wait_until="networkidle",
+                timeout=30000,
             )
 
-        except StopIteration:
-            logger.warning("No posts found for account: %s", account)
-            return None
-        except Exception as e:
-            logger.warning("Attempt %d/%d failed: %s", attempt + 1, retries + 1, e)
-            if attempt == retries:
-                logger.error("All attempts failed for account: %s", account)
-                return None
+            post_links = page.query_selector_all('a[href*="/p/"]')
+            if not post_links:
+                logger.warning("No post links found on profile page")
+                browser.close()
+                return []
 
-    return None
+            # Collect unique shortcodes
+            shortcodes: list[str] = []
+            for link in post_links:
+                href = link.get_attribute("href") or ""
+                sc = href.strip("/").split("/")[-1]
+                if sc and sc not in shortcodes:
+                    shortcodes.append(sc)
+                if len(shortcodes) >= count:
+                    break
+
+            results: list[InstagramPost] = []
+            for sc in shortcodes:
+                page.goto(
+                    f"https://www.instagram.com/p/{sc}/",
+                    wait_until="networkidle",
+                    timeout=20000,
+                )
+                post = _extract_post_from_page(page, sc)
+                if post:
+                    results.append(post)
+                    logger.info("Fetched post %s", sc)
+
+            browser.close()
+            return results
+
+    except Exception as e:
+        logger.error("Playwright fetch failed: %s", e)
+        return []

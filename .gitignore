@@ -36,6 +36,7 @@ test-results/
 # State files
 last_post.json
 state.json
+.ig_cookies.json
 
 # macOS
 .DS_Store

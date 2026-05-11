@@ -35,7 +35,7 @@ import pytz
 from dotenv import load_dotenv
 
 from gemini import analyze_menu_nutrition
-from instagram import InstagramPost, fetch_latest_post
+from instagram import InstagramPost, fetch_latest_post, fetch_recent_posts
 from scheduler import NoonScheduler, PollingScheduler
 from slack import AlertType, send_post_to_slack
 from state import (
@@ -221,12 +221,28 @@ def _poll_callback() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _find_weekly_schedule(posts: list[InstagramPost]) -> Optional[InstagramPost]:
+    """최근 포스트 중 주간식단표를 찾는다 (캡션에 '식단표' 포함)."""
+    for post in posts:
+        if "식단표" in post.caption:
+            return post
+    return None
+
+
+def _find_daily_menu(posts: list[InstagramPost]) -> Optional[InstagramPost]:
+    """최근 포스트 중 오늘의 일일 메뉴를 찾는다 (캡션에 '중식' 포함)."""
+    for post in posts:
+        if "중식" in post.caption:
+            return post
+    return None
+
+
 def _noon_callback() -> None:
     """
     Called daily at NOON_HOUR by NoonScheduler.
 
-    Sends the latest post to Slack and updates both state keys so the
-    polling loop does not send a duplicate immediately after noon.
+    On Mondays: sends the weekly schedule + daily menu.
+    Other days: sends only the daily menu.
     Only runs on weekdays (Mon–Fri) and non-holidays.
     """
     tz = pytz.timezone(TIMEZONE)
@@ -237,19 +253,54 @@ def _noon_callback() -> None:
         logger.info("오늘은 주말 또는 공휴일 (%s) — 12시 알림 건너뜀.", today)
         return
 
-    # Guard against double-fire within the same calendar day
     if get_last_noon_sent_date() == today:
         logger.info("Noon notification already sent today (%s); skipping.", today)
         return
 
-    logger.info("Noon callback triggered — sending today's post to Slack.")
-    post = _fetch_and_send(AlertType.NOON)
-    if post:
-        set_last_noon_sent_date(today)
-        # Also update last_post_id to prevent an immediate duplicate from polling
-        set_last_post_id(post.post_id)
+    logger.info("Noon callback triggered — fetching recent posts.")
+    posts = fetch_recent_posts(INSTAGRAM_ACCOUNT, count=6)
+    if not posts:
+        logger.warning("Noon callback: could not retrieve any posts.")
+        return
+
+    is_monday = now.weekday() == 0
+    sent_any = False
+
+    # 월요일: 주간식단표 먼저 전송
+    if is_monday:
+        weekly = _find_weekly_schedule(posts)
+        if weekly:
+            logger.info("월요일 — 주간식단표 전송: %s", weekly.post_id)
+            send_post_to_slack(SLACK_WEBHOOK_URL, weekly, alert_type=AlertType.NOON)
+            sent_any = True
+        else:
+            logger.warning("월요일이지만 주간식단표를 찾지 못함.")
+
+    # 매일: 오늘의 일일 메뉴 전송
+    daily = _find_daily_menu(posts)
+    if daily:
+        logger.info("오늘의 식단 전송: %s", daily.post_id)
+        nutrition = None
+        if GEMINI_API_KEY:
+            nutrition = analyze_menu_nutrition(daily.image_url, daily.caption, GEMINI_API_KEY)
+        send_post_to_slack(SLACK_WEBHOOK_URL, daily, alert_type=AlertType.NOON, nutrition=nutrition)
+        set_last_post_id(daily.post_id)
+        sent_any = True
     else:
-        logger.warning("Noon callback: could not retrieve or send the post.")
+        # 일일 메뉴 없으면 최신 포스트라도 전송
+        logger.warning("일일 메뉴(중식)를 찾지 못함 — 최신 포스트 전송.")
+        latest = posts[0]
+        nutrition = None
+        if GEMINI_API_KEY:
+            nutrition = analyze_menu_nutrition(latest.image_url, latest.caption, GEMINI_API_KEY)
+        send_post_to_slack(SLACK_WEBHOOK_URL, latest, alert_type=AlertType.NOON, nutrition=nutrition)
+        set_last_post_id(latest.post_id)
+        sent_any = True
+
+    if sent_any:
+        set_last_noon_sent_date(today)
+    else:
+        logger.warning("Noon callback: 아무 포스트도 전송하지 못함.")
 
 
 # ---------------------------------------------------------------------------

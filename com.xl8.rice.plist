@@ -10,6 +10,8 @@
     <array>
         <string>/usr/bin/python3</string>
         <string>/Users/xl8/Project/rice/main.py</string>
+        <string>--mode</string>
+        <string>both</string>
     </array>
 
     <key>WorkingDirectory</key>
