@@ -85,3 +85,43 @@ def set_last_noon_sent_date(date_str: str) -> None:
     state["last_noon_sent_date"] = date_str
     _save(state)
     logger.debug("State: last_noon_sent_date updated to %s", date_str)
+
+
+# ---------------------------------------------------------------------------
+# Public API — per-meal sent date (lunch / dinner / weekly)
+# ---------------------------------------------------------------------------
+
+
+def _get_date(key: str) -> Optional[str]:
+    return _load().get(key)
+
+
+def _set_date(key: str, date_str: str) -> None:
+    state = _load()
+    state[key] = date_str
+    _save(state)
+    logger.debug("State: %s updated to %s", key, date_str)
+
+
+def get_last_lunch_sent_date() -> Optional[str]:
+    return _get_date("last_lunch_sent_date")
+
+
+def set_last_lunch_sent_date(date_str: str) -> None:
+    _set_date("last_lunch_sent_date", date_str)
+
+
+def get_last_dinner_sent_date() -> Optional[str]:
+    return _get_date("last_dinner_sent_date")
+
+
+def set_last_dinner_sent_date(date_str: str) -> None:
+    _set_date("last_dinner_sent_date", date_str)
+
+
+def get_last_weekly_sent_date() -> Optional[str]:
+    return _get_date("last_weekly_sent_date")
+
+
+def set_last_weekly_sent_date(date_str: str) -> None:
+    _set_date("last_weekly_sent_date", date_str)

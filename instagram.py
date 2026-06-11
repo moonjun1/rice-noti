@@ -123,9 +123,13 @@ def fetch_recent_posts(account: str, count: int = 6) -> list[InstagramPost]:
 
             page.goto(
                 f"https://www.instagram.com/{account}/",
-                wait_until="networkidle",
+                wait_until="domcontentloaded",
                 timeout=30000,
             )
+            try:
+                page.wait_for_selector('a[href*="/p/"]', timeout=15000)
+            except Exception:
+                pass
 
             post_links = page.query_selector_all('a[href*="/p/"]')
             if not post_links:
@@ -147,9 +151,13 @@ def fetch_recent_posts(account: str, count: int = 6) -> list[InstagramPost]:
             for sc in shortcodes:
                 page.goto(
                     f"https://www.instagram.com/p/{sc}/",
-                    wait_until="networkidle",
+                    wait_until="domcontentloaded",
                     timeout=20000,
                 )
+                try:
+                    page.wait_for_selector('img[src*="cdninstagram"], meta[property="og:image"]', timeout=10000)
+                except Exception:
+                    pass
                 post = _extract_post_from_page(page, sc)
                 if post:
                     results.append(post)

@@ -39,10 +39,14 @@ from instagram import InstagramPost, fetch_latest_post, fetch_recent_posts
 from scheduler import NoonScheduler, PollingScheduler
 from slack import AlertType, send_post_to_slack
 from state import (
-    get_last_noon_sent_date,
+    get_last_dinner_sent_date,
+    get_last_lunch_sent_date,
     get_last_post_id,
-    set_last_noon_sent_date,
+    get_last_weekly_sent_date,
+    set_last_dinner_sent_date,
+    set_last_lunch_sent_date,
     set_last_post_id,
+    set_last_weekly_sent_date,
 )
 
 # ---------------------------------------------------------------------------
@@ -68,12 +72,14 @@ INSTAGRAM_ACCOUNT: str = os.environ.get("INSTAGRAM_ACCOUNT", "oakwood_cafeteria_
 CHECK_INTERVAL_MINUTES: int = int(os.environ.get("CHECK_INTERVAL_MINUTES", "15"))
 NOON_HOUR: int = int(os.environ.get("NOON_HOUR", "12"))
 NOON_MINUTE: int = int(os.environ.get("NOON_MINUTE", "20"))
+DINNER_HOUR: int = int(os.environ.get("DINNER_HOUR", "17"))
+DINNER_MINUTE: int = int(os.environ.get("DINNER_MINUTE", "0"))
 TIMEZONE: str = os.environ.get("TIMEZONE", "Asia/Seoul")
 GEMINI_API_KEY: str = os.environ.get("GEMINI_API_KEY", "")
 
-# 인스타 체크 활성 시간대 (10:30 ~ 12:30)
-POLL_WINDOW_START = (10, 30)  # (hour, minute)
-POLL_WINDOW_END   = (12, 30)
+# 인스타 체크 활성 시간대
+LUNCH_WINDOW  = ((10, 30), (12, 30))
+DINNER_WINDOW = ((16,  0), (17,  0))
 
 
 # ---------------------------------------------------------------------------
@@ -88,11 +94,61 @@ def _is_workday(now: datetime) -> bool:
     return now.date() not in kr_holidays
 
 
-def _is_in_poll_window(now: datetime) -> bool:
-    """현재 시각이 10:30 ~ 12:30 사이이면 True."""
-    start = now.replace(hour=POLL_WINDOW_START[0], minute=POLL_WINDOW_START[1], second=0, microsecond=0)
-    end   = now.replace(hour=POLL_WINDOW_END[0],   minute=POLL_WINDOW_END[1],   second=0, microsecond=0)
+def _in_window(now: datetime, window: tuple[tuple[int, int], tuple[int, int]]) -> bool:
+    (sh, sm), (eh, em) = window
+    start = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end   = now.replace(hour=eh, minute=em, second=0, microsecond=0)
     return start <= now <= end
+
+
+def _parse_post_datetime(post: InstagramPost, tz) -> Optional[datetime]:
+    """Parse post.timestamp (ISO8601) into a tz-aware datetime in *tz*."""
+    if not post.timestamp:
+        return None
+    raw = post.timestamp.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = pytz.utc.localize(dt)
+    return dt.astimezone(tz)
+
+
+def _is_today_post(post: InstagramPost, tz) -> bool:
+    dt = _parse_post_datetime(post, tz)
+    if dt is None:
+        return False
+    return dt.date() == datetime.now(tz).date()
+
+
+# 포스트 업로드 시각(KST) 기준 끼니 판별 — 캡션 키워드 의존 제거.
+# 카페테리아가 캡션 양식("중식입니다." 등)을 바꿔도 깨지지 않도록,
+# 점심은 오전 10~12시, 저녁은 오후 16~18시 사이에 올라온 포스트로 본다.
+LUNCH_POST_HOURS = (10, 12)   # 10:00 ≤ 업로드 < 12:00 → 점심
+DINNER_POST_HOURS = (16, 18)  # 16:00 ≤ 업로드 < 18:00 → 저녁
+
+
+def _post_meal_type(post: "InstagramPost", tz) -> Optional[str]:
+    """오늘 업로드된 포스트면 업로드 시각으로 'lunch'/'dinner' 분류, 아니면 None."""
+    dt = _parse_post_datetime(post, tz)
+    if dt is None or dt.date() != datetime.now(tz).date():
+        return None
+    if LUNCH_POST_HOURS[0] <= dt.hour < LUNCH_POST_HOURS[1]:
+        return "lunch"
+    if DINNER_POST_HOURS[0] <= dt.hour < DINNER_POST_HOURS[1]:
+        return "dinner"
+    return None
+
+
+def _find_meal_post(
+    posts: list["InstagramPost"], meal: str, tz
+) -> Optional["InstagramPost"]:
+    """오늘 업로드 시각이 *meal*('lunch'|'dinner') 끼니에 해당하는 첫 포스트."""
+    for post in posts:
+        if _post_meal_type(post, tz) == meal:
+            return post
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -174,46 +230,75 @@ def _fetch_and_send(alert_type: AlertType) -> Optional[InstagramPost]:
 # ---------------------------------------------------------------------------
 
 
+def _send_meal(
+    post: InstagramPost,
+    alert_type: AlertType,
+    today: str,
+    meal: str,
+) -> bool:
+    """Run Gemini analysis (if configured) and post to Slack. Mark state on success."""
+    nutrition = None
+    if GEMINI_API_KEY:
+        nutrition = analyze_menu_nutrition(post.image_url, post.caption, GEMINI_API_KEY)
+    sent = send_post_to_slack(SLACK_WEBHOOK_URL, post, alert_type=alert_type, nutrition=nutrition)
+    if sent:
+        set_last_post_id(post.post_id)
+        if meal == "lunch":
+            set_last_lunch_sent_date(today)
+        elif meal == "dinner":
+            set_last_dinner_sent_date(today)
+    return sent
+
+
 def _poll_callback() -> None:
     """
     Called every CHECK_INTERVAL_MINUTES by PollingScheduler.
 
-    Sends a Slack alert only when the scraped post ID differs from the
-    last recorded post ID (new post detection).
-    Only runs on weekdays (Mon–Fri), non-holidays, between 10:30–12:30 KST.
+    평일 한정. 점심 윈도우(10:30~12:30)에는 오늘 날짜의 '중식' 포스트를,
+    저녁 윈도우(16:00~17:00)에는 오늘 날짜의 '석식' 포스트를 찾아 전송.
+    각 끼니는 하루 한 번만 전송.
     """
     tz = pytz.timezone(TIMEZONE)
     now = datetime.now(tz)
+    today = now.strftime("%Y-%m-%d")
 
     if not _is_workday(now):
         logger.info("오늘은 주말 또는 공휴일 — 폴링 건너뜀.")
         return
-    if not _is_in_poll_window(now):
-        logger.info("현재 시각 %s은 체크 시간대(10:30~12:30) 외 — 폴링 건너뜀.", now.strftime("%H:%M"))
+
+    in_lunch  = _in_window(now, LUNCH_WINDOW)
+    in_dinner = _in_window(now, DINNER_WINDOW)
+    if not (in_lunch or in_dinner):
+        logger.info("현재 %s — 폴링 시간대 외, 건너뜀.", now.strftime("%H:%M"))
         return
 
-    logger.info("Polling Instagram for new posts...")
-    try:
-        post = fetch_latest_post(INSTAGRAM_ACCOUNT)
-    except LoginWallError as exc:
-        logger.error("Login wall during polling; skipping this cycle. %s", exc)
+    lunch_needed  = in_lunch  and get_last_lunch_sent_date()  != today
+    dinner_needed = in_dinner and get_last_dinner_sent_date() != today
+    if not (lunch_needed or dinner_needed):
+        logger.info("이미 해당 끼니 전송 완료 — 건너뜀.")
         return
 
-    if post is None:
-        logger.info("No post retrieved; will retry at next interval.")
+    logger.info("Polling Instagram (lunch=%s, dinner=%s)...", lunch_needed, dinner_needed)
+    posts = fetch_recent_posts(INSTAGRAM_ACCOUNT, count=6)
+    if not posts:
+        logger.info("No posts retrieved; will retry next interval.")
         return
 
-    last_seen = get_last_post_id()
-    if post.post_id == last_seen:
-        logger.info("No new post (latest: %s).", post.post_id)
-        return
+    if lunch_needed:
+        lunch = _find_meal_post(posts, "lunch", tz)
+        if lunch:
+            logger.info("점심(중식) 새 포스트 감지: %s", lunch.post_id)
+            _send_meal(lunch, AlertType.IMMEDIATE, today, "lunch")
+        else:
+            logger.info("오늘자 중식 포스트 아직 없음.")
 
-    logger.info(
-        "New post detected: %s (previous: %s)", post.post_id, last_seen or "<none>"
-    )
-    sent = send_post_to_slack(SLACK_WEBHOOK_URL, post, alert_type=AlertType.IMMEDIATE)
-    if sent:
-        set_last_post_id(post.post_id)
+    if dinner_needed:
+        dinner = _find_meal_post(posts, "dinner", tz)
+        if dinner:
+            logger.info("저녁(석식) 새 포스트 감지: %s", dinner.post_id)
+            _send_meal(dinner, AlertType.IMMEDIATE, today, "dinner")
+        else:
+            logger.info("오늘자 석식 포스트 아직 없음.")
 
 
 # ---------------------------------------------------------------------------
@@ -221,86 +306,85 @@ def _poll_callback() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _find_weekly_schedule(posts: list[InstagramPost]) -> Optional[InstagramPost]:
-    """최근 포스트 중 주간식단표를 찾는다 (캡션에 '식단표' 포함)."""
+def _find_weekly_schedule(posts: list[InstagramPost], tz) -> Optional[InstagramPost]:
+    """오늘 날짜의 주간식단표 포스트 (캡션에 '식단표' 포함)."""
     for post in posts:
-        if "식단표" in post.caption:
+        if "식단표" in (post.caption or "") and _is_today_post(post, tz):
             return post
     return None
 
 
-def _find_daily_menu(posts: list[InstagramPost]) -> Optional[InstagramPost]:
-    """최근 포스트 중 오늘의 일일 메뉴를 찾는다 (캡션에 '중식' 포함)."""
-    for post in posts:
-        if "중식" in post.caption:
-            return post
-    return None
-
-
-def _noon_callback() -> None:
+def _lunch_callback() -> None:
     """
-    Called daily at NOON_HOUR by NoonScheduler.
-
-    On Mondays: sends the weekly schedule + daily menu.
-    Other days: sends only the daily menu.
-    Only runs on weekdays (Mon–Fri) and non-holidays.
+    12:20 정시 점심 알림. 월요일에는 주간식단표도 함께 전송.
+    이미 폴링에서 전송됐으면 건너뜀.
     """
     tz = pytz.timezone(TIMEZONE)
     now = datetime.now(tz)
     today = now.strftime("%Y-%m-%d")
 
     if not _is_workday(now):
-        logger.info("오늘은 주말 또는 공휴일 (%s) — 12시 알림 건너뜀.", today)
+        logger.info("오늘은 주말/공휴일 (%s) — 점심 알림 건너뜀.", today)
         return
 
-    if get_last_noon_sent_date() == today:
-        logger.info("Noon notification already sent today (%s); skipping.", today)
+    lunch_done  = get_last_lunch_sent_date()  == today
+    weekly_done = get_last_weekly_sent_date() == today
+    is_monday   = now.weekday() == 0
+
+    if lunch_done and (not is_monday or weekly_done):
+        logger.info("점심 알림 이미 처리됨 (%s).", today)
         return
 
-    logger.info("Noon callback triggered — fetching recent posts.")
+    logger.info("점심 정시 알림 — 포스트 조회.")
     posts = fetch_recent_posts(INSTAGRAM_ACCOUNT, count=6)
     if not posts:
-        logger.warning("Noon callback: could not retrieve any posts.")
+        logger.warning("점심 알림: 포스트를 받지 못함.")
         return
 
-    is_monday = now.weekday() == 0
-    sent_any = False
-
-    # 월요일: 주간식단표 먼저 전송
-    if is_monday:
-        weekly = _find_weekly_schedule(posts)
+    if is_monday and not weekly_done:
+        weekly = _find_weekly_schedule(posts, tz)
         if weekly:
             logger.info("월요일 — 주간식단표 전송: %s", weekly.post_id)
-            send_post_to_slack(SLACK_WEBHOOK_URL, weekly, alert_type=AlertType.NOON)
-            sent_any = True
+            if send_post_to_slack(SLACK_WEBHOOK_URL, weekly, alert_type=AlertType.NOON):
+                set_last_weekly_sent_date(today)
         else:
-            logger.warning("월요일이지만 주간식단표를 찾지 못함.")
+            logger.info("월요일이지만 오늘자 주간식단표 없음.")
 
-    # 매일: 오늘의 일일 메뉴 전송
-    daily = _find_daily_menu(posts)
-    if daily:
-        logger.info("오늘의 식단 전송: %s", daily.post_id)
-        nutrition = None
-        if GEMINI_API_KEY:
-            nutrition = analyze_menu_nutrition(daily.image_url, daily.caption, GEMINI_API_KEY)
-        send_post_to_slack(SLACK_WEBHOOK_URL, daily, alert_type=AlertType.NOON, nutrition=nutrition)
-        set_last_post_id(daily.post_id)
-        sent_any = True
-    else:
-        # 일일 메뉴 없으면 최신 포스트라도 전송
-        logger.warning("일일 메뉴(중식)를 찾지 못함 — 최신 포스트 전송.")
-        latest = posts[0]
-        nutrition = None
-        if GEMINI_API_KEY:
-            nutrition = analyze_menu_nutrition(latest.image_url, latest.caption, GEMINI_API_KEY)
-        send_post_to_slack(SLACK_WEBHOOK_URL, latest, alert_type=AlertType.NOON, nutrition=nutrition)
-        set_last_post_id(latest.post_id)
-        sent_any = True
+    if not lunch_done:
+        lunch = _find_meal_post(posts, "lunch", tz)
+        if lunch:
+            logger.info("점심 메뉴 전송: %s", lunch.post_id)
+            _send_meal(lunch, AlertType.NOON, today, "lunch")
+        else:
+            logger.info("오늘자 중식 포스트 없음 — 점심 알림 생략.")
 
-    if sent_any:
-        set_last_noon_sent_date(today)
+
+def _dinner_callback() -> None:
+    """17:00 정시 저녁 알림. 폴링에서 이미 전송됐으면 건너뜀."""
+    tz = pytz.timezone(TIMEZONE)
+    now = datetime.now(tz)
+    today = now.strftime("%Y-%m-%d")
+
+    if not _is_workday(now):
+        logger.info("오늘은 주말/공휴일 (%s) — 저녁 알림 건너뜀.", today)
+        return
+
+    if get_last_dinner_sent_date() == today:
+        logger.info("저녁 알림 이미 처리됨 (%s).", today)
+        return
+
+    logger.info("저녁 정시 알림 — 포스트 조회.")
+    posts = fetch_recent_posts(INSTAGRAM_ACCOUNT, count=6)
+    if not posts:
+        logger.warning("저녁 알림: 포스트를 받지 못함.")
+        return
+
+    dinner = _find_meal_post(posts, "dinner", tz)
+    if dinner:
+        logger.info("저녁 메뉴 전송: %s", dinner.post_id)
+        _send_meal(dinner, AlertType.NOON, today, "dinner")
     else:
-        logger.warning("Noon callback: 아무 포스트도 전송하지 못함.")
+        logger.info("오늘자 석식 포스트 없음 — 저녁 알림 생략.")
 
 
 # ---------------------------------------------------------------------------
@@ -308,16 +392,32 @@ def _noon_callback() -> None:
 # ---------------------------------------------------------------------------
 
 
-def run_both() -> None:
-    """Run polling and noon scheduler concurrently (blocks until interrupted)."""
-    noon_sched = NoonScheduler(
-        callback=_noon_callback,
+def _build_lunch_scheduler() -> NoonScheduler:
+    return NoonScheduler(
+        callback=_lunch_callback,
         hour=NOON_HOUR,
         minute=NOON_MINUTE,
         timezone=TIMEZONE,
     )
-    noon_sched.start()
-    logger.info("Next noon notification: %s", noon_sched.next_run_str())
+
+
+def _build_dinner_scheduler() -> NoonScheduler:
+    return NoonScheduler(
+        callback=_dinner_callback,
+        hour=DINNER_HOUR,
+        minute=DINNER_MINUTE,
+        timezone=TIMEZONE,
+    )
+
+
+def run_both() -> None:
+    """Run polling + lunch + dinner schedulers concurrently."""
+    lunch_sched  = _build_lunch_scheduler()
+    dinner_sched = _build_dinner_scheduler()
+    lunch_sched.start()
+    dinner_sched.start()
+    logger.info("Next lunch:  %s",  lunch_sched.next_run_str())
+    logger.info("Next dinner: %s", dinner_sched.next_run_str())
 
     poll_sched = PollingScheduler(
         callback=_poll_callback,
@@ -328,7 +428,8 @@ def run_both() -> None:
     _wait_for_shutdown()
 
     poll_sched.stop()
-    noon_sched.stop()
+    lunch_sched.stop()
+    dinner_sched.stop()
 
 
 def run_poll_only() -> None:
@@ -343,17 +444,16 @@ def run_poll_only() -> None:
 
 
 def run_noon_only() -> None:
-    """Run only the noon scheduler (blocks until interrupted)."""
-    noon_sched = NoonScheduler(
-        callback=_noon_callback,
-        hour=NOON_HOUR,
-        minute=NOON_MINUTE,
-        timezone=TIMEZONE,
-    )
-    noon_sched.start()
-    logger.info("Next noon notification: %s", noon_sched.next_run_str())
+    """Run only the lunch + dinner schedulers (blocks until interrupted)."""
+    lunch_sched  = _build_lunch_scheduler()
+    dinner_sched = _build_dinner_scheduler()
+    lunch_sched.start()
+    dinner_sched.start()
+    logger.info("Next lunch:  %s",  lunch_sched.next_run_str())
+    logger.info("Next dinner: %s", dinner_sched.next_run_str())
     _wait_for_shutdown()
-    noon_sched.stop()
+    lunch_sched.stop()
+    dinner_sched.stop()
 
 
 def run_once() -> None:
@@ -423,11 +523,14 @@ def main() -> None:
 
     mode_label = "once" if args.once else args.mode
     logger.info(
-        "Rice starting up (account=@%s, mode=%s, interval=%dm, noon=%02d:00 %s)",
+        "Rice starting up (account=@%s, mode=%s, interval=%dm, lunch=%02d:%02d, dinner=%02d:%02d %s)",
         INSTAGRAM_ACCOUNT,
         mode_label,
         CHECK_INTERVAL_MINUTES,
         NOON_HOUR,
+        NOON_MINUTE,
+        DINNER_HOUR,
+        DINNER_MINUTE,
         TIMEZONE,
     )
 
